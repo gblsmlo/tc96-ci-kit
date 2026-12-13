@@ -14,6 +14,23 @@ rules and a short caller.
 Only the baseline tooling exists today. Each layer lands in its own pull request, in the order above, after the
 project it serves has a green default branch.
 
+## `ci-ok`
+
+The aggregator every layer ends with. It fails unless each needed job succeeded or was skipped, names the jobs that
+did not, and writes every job's result to the step summary. Skipped counts as passing because a job skipped by its
+`if:` must not block a merge, while a workflow skipped by `paths:` would leave a required check pending forever.
+
+```yaml
+  ci-ok:
+    if: always()
+    needs: [static, unit]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: gblsmlo/tc96-ci-kit/actions/ci-ok@<sha> # <tag>
+        with:
+          needs: ${{ toJSON(needs) }}
+```
+
 ## Why it is public
 
 The callers belong to two owners and one of them is public. GitHub shares a private repository's workflows only with
@@ -45,8 +62,8 @@ change here never breaks every project at once.
 
 ## Checks
 
-`self-check` runs the baseline tests, `actionlint` and `zizmor` on every pull request; `ci-ok` is the one check to
-require.
+`self-check` runs the baseline tests, `actionlint`, `zizmor` and the `ci-ok` action's own cases (passing, failed,
+cancelled) on every pull request; `ci-ok` is the one check to require.
 
 ```bash
 python3 -m unittest discover -s baseline -v

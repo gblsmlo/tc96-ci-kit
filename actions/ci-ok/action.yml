@@ -1,0 +1,24 @@
+name: ci-ok
+description: >-
+  The one check a branch protection requires. Fails unless every needed job succeeded or was skipped, and lists each
+  job's result in the step summary.
+inputs:
+  needs:
+    description: The calling job's `toJSON(needs)`.
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        NEEDS: ${{ inputs.needs }}
+      run: |
+        {
+          echo '| Job | Result |'
+          echo '| --- | --- |'
+          echo "$NEEDS" | jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"'
+        } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        echo "$NEEDS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")' > /dev/null || {
+          echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | "::error::\(.key) ended \(.value.result)"'
+          exit 1
+        }
