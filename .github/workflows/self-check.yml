@@ -43,12 +43,43 @@ jobs:
           min-severity: medium
           advanced-security: false
 
-  ci-ok:
-    if: always()
-    needs: [baseline, workflows]
+  ci-ok-action:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Passes when every job succeeded or was skipped
+        uses: ./actions/ci-ok
+        with:
+          needs: '{"a":{"result":"success"},"b":{"result":"skipped"}}'
+      - name: Fails when a job failed
+        id: failing
+        continue-on-error: true
+        uses: ./actions/ci-ok
+        with:
+          needs: '{"a":{"result":"success"},"b":{"result":"failure"}}'
+      - name: Fails when a job was cancelled
+        id: cancelled
+        continue-on-error: true
+        uses: ./actions/ci-ok
+        with:
+          needs: '{"a":{"result":"cancelled"}}'
       - env:
-          RESULTS: ${{ toJSON(needs) }}
-        run: echo "$RESULTS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")'
+          FAILING: ${{ steps.failing.outcome }}
+          CANCELLED: ${{ steps.cancelled.outcome }}
+        run: test "$FAILING" = failure && test "$CANCELLED" = failure
+
+  ci-ok:
+    if: always()
+    needs: [baseline, workflows, ci-ok-action]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./actions/ci-ok
+        with:
+          needs: ${{ toJSON(needs) }}
