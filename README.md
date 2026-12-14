@@ -8,11 +8,16 @@ rules and a short caller.
 | L0 Local hooks | commit, push | the author's machine | `hooks/lefthook.yml`, `tc96-affected --exclude` | `lefthook.yml` with `extends`, the `ci:*` scripts |
 | L1 Pull request | push to a PR | merge, through `ci-ok` | reusable `pr.yml`, `setup` action, `actions/plan` and the planner | `.github/ci/plan.json`, a short `ci.yml` |
 | L2 Merge queue | `merge_group` | merge | the same `pr.yml` | nothing extra |
-| L3 Main and nightly | push to main, schedule | release | reusable `main.yml`, `nightly.yml` | the triggers |
-| L4 Release | tag or promotion | production | reusable `release.yml` | release config |
+| L3 Main and nightly | push to main, schedule | the default branch's health | `actions/changed-since`, `actions/main-health`, `examples/nightly.yml`, `examples/ci-main.yml` | the triggers, the on-demand workflow |
+| L4 Release | a version bump on main | production | `actions/release`, the `release` job of `examples/ci-main.yml` | the job, the publish command |
 
-L0 and the L1 planner and actions exist today; `pr.yml` and the later layers do not yet. Each layer lands in its own pull request, in the order above, after the
-project it serves has a green default branch.
+L0, the L1 planner and actions, and the L3 and L4 actions and examples exist today; the reusable `pr.yml` does not yet.
+L3 and L4 are actions and copyable examples, not reusable workflows, because service containers, `env` and secrets
+differ per project and a reusable workflow cannot take services as inputs.
+
+GitHub's merge queue needs a public repository, or Enterprise Cloud for an organization's private repository. The
+planner already treats `merge_group` as a non-PR event: it matches only `pull_request` (`planner/src/plan.ts`,
+`planner/src/ci.ts`), so a merge group runs every job and every test.
 
 ## `ci-ok`
 
@@ -177,6 +182,44 @@ committed file and not a cache, which two jobs can restore at different versions
 `tc96-ci timings --group <name>`: it runs the group's tests unsharded at scope `all` and has Bun write the file
 (`--update-timings`); commit the result. It exits 1 for a group with no `timings` path.
 
+## L3 — Main and nightly
+
+Three `tc96-ci` subcommands, each wrapped by an action that needs Bun on PATH and no `bun install`. They call GitHub
+through the `gh` CLI with the job's `GITHUB_TOKEN`.
+
+- `changed-since --workflow <file> --branch <name> --sha <sha>` (`actions/changed-since`, needs `actions: read`): outputs
+  `changed=true` when the workflow has no successful run on the branch or the last one ran another commit, and
+  `changed=false` otherwise. When GitHub cannot be read it warns and outputs `changed=true`: a nightly that runs for
+  nothing costs less than one that silently never runs.
+- `main-health --result <success|failure|cancelled|skipped> --label <name> [--run-url <url>]` (`actions/main-health`,
+  needs `issues: write`): keeps one open issue, titled `Default branch CI is red`, with the label (default `ci-red`,
+  created when missing). A failure opens it, or comments the run URL when it is already open; a success comments and
+  closes it; a cancelled or skipped run changes nothing. Pass `needs.ci-ok.result` from a job with
+  `if: always() && github.event_name != 'pull_request'`.
+
+The nightly runs only the on-demand suites (a browser e2e run, a slow audit) and not the whole CI, because a push to
+the default branch already ran the full CI on every merged commit; `changed-since` compares with the last successful
+nightly, so an unchanged branch costs one small job. Examples: [`examples/nightly.yml`](examples/nightly.yml) and
+[`examples/ci-main.yml`](examples/ci-main.yml), the `health` job for a project's own `ci.yml`.
+
+## L4 — Release
+
+`release [--version-file <path>] [--tag-prefix v] [--check ci-ok] [--sha <sha>] [--publish <command>]`
+(`actions/release`, needs `contents: write` and `checks: read`) releases the `version` of a JSON file, in this order:
+
+- The tag is the prefix plus the version. If it is already on the remote, it outputs `released=false` and stops with
+  exit 0.
+- The check run named by `--check` on the commit must be completed with conclusion `success`; a missing, pending or
+  failed check exits 1 and names the state. `--check ''` disables the gate, for a first release only.
+- `--publish` runs through `bash -c`; a non-zero exit stops with that code and creates no release.
+- `gh release create <tag> --target <sha> --generate-notes --latest`, then the outputs `released`, `tag` and
+  `version`.
+
+The commit is built and tested once, by its CI; the release reuses that commit's `ci-ok` and never re-runs the suite.
+It runs as a job of the project's CI after `ci-ok`, on a push to the default branch: a workflow of its own would
+start before `ci-ok` finished and fail the gate. Example: the `release` job of
+[`examples/ci-main.yml`](examples/ci-main.yml).
+
 ## Local hooks (L0)
 
 `hooks/lefthook.yml` is the base [Lefthook](https://lefthook.dev) config. A project extends it from the installed
@@ -217,12 +260,13 @@ change here never breaks every project at once.
 
 ## Checks
 
-`self-check` runs the baseline tests, the planner's tests and type check, `actionlint`, `zizmor` and the `ci-ok` action's own cases (passing, failed,
+`self-check` runs the baseline tests, the planner's tests and type check, `actionlint` and `zizmor` (also over `examples/`) and the `ci-ok` action's own cases (passing, failed,
 cancelled) on every pull request; `ci-ok` is the one check to require.
 
 ```bash
 python3 -m unittest discover -s baseline -v
 bun test && bunx tsc --noEmit
 actionlint
-zizmor --min-severity medium .github actions
+actionlint -ignore 'could not read reusable workflow file' examples/*.yml
+zizmor --min-severity medium .github actions examples/*.yml
 ```

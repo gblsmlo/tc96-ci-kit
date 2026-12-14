@@ -1,0 +1,30 @@
+name: changed-since
+description: >-
+  Says whether a branch moved since the last successful run of a workflow, so a nightly can skip an unchanged branch.
+  Outputs `changed=true` when there is no such run, the head differs, or GitHub cannot be read. Needs Bun on PATH and
+  `actions: read`; it needs no checkout and no `bun install`.
+inputs:
+  workflow:
+    description: File name of the workflow whose last successful run is compared, such as `nightly.yml`.
+    required: true
+  branch:
+    description: The branch to compare.
+    default: ${{ github.event.repository.default_branch }}
+  sha:
+    description: The commit the branch is at now.
+    default: ${{ github.sha }}
+outputs:
+  changed:
+    description: "`true` when the branch moved since the last successful run, or when that cannot be known."
+    value: ${{ steps.since.outputs.changed }}
+runs:
+  using: composite
+  steps:
+    - id: since
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        WORKFLOW: ${{ inputs.workflow }}
+        BRANCH: ${{ inputs.branch }}
+        SHA: ${{ inputs.sha }}
+      run: bun "$GITHUB_ACTION_PATH/../../planner/src/ci.ts" changed-since --workflow "$WORKFLOW" --branch "$BRANCH" --sha "$SHA" --github-output

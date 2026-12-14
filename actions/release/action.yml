@@ -1,0 +1,43 @@
+name: release
+description: >-
+  Tags and releases the version in a version file, once per version, and only when the commit's CI check is green: it
+  reuses that check and never re-runs the suite. Needs Bun on PATH, a checkout, and
+  `contents: write` and `checks: read`; it needs no `bun install`.
+inputs:
+  version-file:
+    description: JSON file with the `version` field, relative to the repository root.
+    default: package.json
+  tag-prefix:
+    description: Prepended to the version to make the tag.
+    default: v
+  check:
+    description: >-
+      Name of the check run that must have succeeded on the commit. An empty value disables the gate; use that for a
+      first release only.
+    default: ci-ok
+  publish:
+    description: A shell command that publishes the build (a package, an image) before the release is created.
+    default: ""
+outputs:
+  released:
+    description: "`true` when a release was created, `false` when the tag already existed."
+    value: ${{ steps.release.outputs.released }}
+  tag:
+    description: The tag of the version.
+    value: ${{ steps.release.outputs.tag }}
+  version:
+    description: The version read from the version file.
+    value: ${{ steps.release.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - id: release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        VERSION_FILE: ${{ inputs.version-file }}
+        TAG_PREFIX: ${{ inputs.tag-prefix }}
+        CHECK: ${{ inputs.check }}
+        PUBLISH: ${{ inputs.publish }}
+      run: bun "$GITHUB_ACTION_PATH/../../planner/src/ci.ts" release --version-file "$VERSION_FILE" --tag-prefix "$TAG_PREFIX" --check "$CHECK" --publish "$PUBLISH" --github-output
