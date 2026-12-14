@@ -21,6 +21,8 @@ import {
   selectionRules,
   unitGroupNames,
 } from './plan'
+import { changedSince, type GhResult, LAYER_FLAGS, type LayerIo, mainHealth, release } from './layers'
+import { writeOutputs } from './outputs'
 import { readWorkspaces, selectWorkspaces, testCommand, testCommandWith, testedWorkspaces } from './select'
 
 /**
@@ -30,13 +32,18 @@ import { readWorkspaces, selectWorkspaces, testCommand, testCommandWith, testedW
  *   tc96-ci timings --group <name> [--config <path>]
  *   tc96-ci local [--base <ref>] [--config <path>]
  *   tc96-ci match --job <name> [--base <ref>] [--event <name>] [--config <path>] [--github-output]
+ *   tc96-ci changed-since --workflow <file> --branch <name> --sha <sha> [--github-output]
+ *   tc96-ci main-health --result success|failure|cancelled|skipped --label <name> [--run-url <url>]
+ *   tc96-ci release [--version-file <path>] [--tag-prefix <p>] [--check <name>] [--sha <sha>] [--publish <command>] [--github-output]
  * `plan` prints which jobs a change runs, the unit scope and the unit groups (`--github-output` writes them as the
  * `jobs`, `scope`, `unit_groups` and `unit_matrix` step outputs); `unit` runs the unit tests of a scope, or with
  * `--group` only those of one unit group of the config, and with `--shard K/N` only shard K of the N the config's
  * `shards` gives that group; `timings` runs a sharded group's tests and has Bun write the group's timings file; `local` runs, in order, every job the plan of the current change selects, unit once
  * per planned group, so a workflow can be proven before it is pushed. `match` decides whether an on-demand job of the
  * config (`onDemand`) runs: always on a manual run, on a pull request only when a changed file matches its globs
- * (`--github-output` writes `run` and `reason`). The config is `.github/ci/plan.json` unless `--config` names another.
+ * (`--github-output` writes `run` and `reason`). `changed-since` says whether the branch moved since the last green run
+ * of a workflow (a nightly's cost guard); `main-health` keeps one tracking issue open while the default branch is red;
+ * `release` tags and releases a version bump on a commit whose check is green. Those three call `gh`. The config is `.github/ci/plan.json` unless `--config` names another.
  */
 export const CI_USAGE = [
   'Usage: tc96-ci plan [--base <ref>] [--event <name>] [--draft true|false] [--ci-label true|false] [--skip-label true|false] [--config <path>] [--github-output]',
@@ -44,19 +51,20 @@ export const CI_USAGE = [
   '       tc96-ci timings --group <name> [--config <path>]',
   '       tc96-ci local [--base <ref>] [--config <path>]',
   '       tc96-ci match --job <name> [--base <ref>] [--event <name>] [--config <path>] [--github-output]',
+  '       tc96-ci changed-since --workflow <file> --branch <name> --sha <sha> [--github-output]',
+  '       tc96-ci main-health --result success|failure|cancelled|skipped --label <name> [--run-url <url>]',
+  '       tc96-ci release [--version-file <path>] [--tag-prefix <p>] [--check <name>] [--sha <sha>] [--publish <command>] [--github-output]',
 ].join('\n')
 
 /** Every workspace's tests, one workspace at a time as the root `test` script runs them. */
 export const ALL_TESTS = ['bun', 'run', '--sequential', '--no-exit-on-error', '--filter', '*', 'test']
 
-export type CiIo = CliIo & {
-  /** The names of the root package.json scripts. */
-  scripts: (root: string) => Promise<string[]>
-  /** The file GitHub Actions reads step outputs from (`GITHUB_OUTPUT`), when the run is on Actions. */
-  githubOutput: string | undefined
-  appendOutput: (path: string, text: string) => Promise<void>
-  exists: (path: string) => Promise<boolean>
-}
+export type CiIo = CliIo &
+  LayerIo & {
+    /** The names of the root package.json scripts. */
+    scripts: (root: string) => Promise<string[]>
+    exists: (path: string) => Promise<boolean>
+  }
 
 type Args = {
   base: string
@@ -70,6 +78,7 @@ type Args = {
   job?: string
   config: string
   githubOutput: boolean
+  layer: Record<string, string>
 }
 
 const VALUE_FLAGS = [
@@ -83,6 +92,7 @@ const VALUE_FLAGS = [
   '--shard',
   '--job',
   '--config',
+  ...LAYER_FLAGS,
 ] as const
 
 const parseArgs = (args: string[]): Args | string => {
@@ -94,6 +104,7 @@ const parseArgs = (args: string[]): Args | string => {
     skipLabel: false,
     config: CONFIG_PATH,
     githubOutput: false,
+    layer: {},
   }
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
@@ -111,6 +122,7 @@ const parseArgs = (args: string[]): Args | string => {
     else if (arg === '--shard') parsed.shard = value
     else if (arg === '--job') parsed.job = value
     else if (arg === '--config') parsed.config = value
+    else if ((LAYER_FLAGS as readonly string[]).includes(arg)) parsed.layer[arg.slice(2)] = value
     else if (value !== 'true' && value !== 'false') return `${arg} takes true or false`
     else if (arg === '--draft') parsed.draft = value === 'true'
     else if (arg === '--skip-label') parsed.skipLabel = value === 'true'
@@ -322,23 +334,34 @@ const match = async (args: Args, io: CiIo): Promise<number> => {
   return writeOutputs(io, { run: result.run, reason: result.reason })
 }
 
-const writeOutputs = async (io: CiIo, outputs: Record<string, string | number | boolean>): Promise<number> => {
-  if (!io.githubOutput) {
-    io.error('--github-output needs GITHUB_OUTPUT, which only GitHub Actions sets')
-    return 1
-  }
-  if (Object.values(outputs).some((value) => /[\r\n]/.test(String(value)))) {
-    io.error('a step output cannot hold a line break')
-    return 1
-  }
-  const text = Object.entries(outputs)
-    .map(([key, value]) => `${key}=${value}\n`)
-    .join('')
-  await io.appendOutput(io.githubOutput, text)
-  return 0
-}
+const changedSinceCommand = (args: Args, io: CiIo) => changedSince({ values: args.layer, githubOutput: args.githubOutput }, io)
+const mainHealthCommand = (args: Args, io: CiIo) => mainHealth({ values: args.layer, githubOutput: args.githubOutput }, io)
+const releaseCommand = (args: Args, io: CiIo) => release({ values: args.layer, githubOutput: args.githubOutput }, io)
 
-const COMMANDS = { plan, unit, timings, local, match } as const
+const COMMANDS = {
+  plan,
+  unit,
+  timings,
+  local,
+  match,
+  'changed-since': changedSinceCommand,
+  'main-health': mainHealthCommand,
+  release: releaseCommand,
+} as const
+
+export const spawnGh = async (args: string[]): Promise<GhResult> => {
+  try {
+    const child = Bun.spawn(['gh', ...args], { stdout: 'pipe', stderr: 'pipe' })
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ])
+    return { ok: code === 0, stdout, stderr: stderr.trim() }
+  } catch (error) {
+    return { ok: false, stdout: '', stderr: `cannot run gh: ${(error as Error).message}` }
+  }
+}
 
 /** Exit codes: the jobs' own; 1 for bad arguments or a bad config; 2 when git cannot list the change. */
 export const ciMain = async (args: string[], io: CiIo): Promise<number> => {
@@ -366,6 +389,8 @@ if (import.meta.main)
       scripts: async (root) => Object.keys((await Bun.file(join(root, 'package.json')).json()).scripts ?? {}),
       githubOutput: process.env.GITHUB_OUTPUT,
       appendOutput: appendFile,
+      gh: spawnGh,
+      env: process.env,
       exists: (path) => Bun.file(path).exists(),
     }),
   )

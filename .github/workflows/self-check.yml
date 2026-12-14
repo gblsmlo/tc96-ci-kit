@@ -51,10 +51,13 @@ jobs:
         with:
           version: 1.7.12
           cache: false
+      # The examples call workflows a project owns, which this repository does not have.
+      - run: actionlint -ignore 'could not read reusable workflow file' examples/*.yml
       - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           version: 1.33.1
           min-severity: medium
+          inputs: .github actions examples/nightly.yml examples/ci-main.yml
           advanced-security: false
 
   ci-ok-action:

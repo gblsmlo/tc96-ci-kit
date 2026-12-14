@@ -1,0 +1,5 @@
+rules:
+  unpinned-uses:
+    ignore:
+      - nightly.yml
+      - ci-main.yml

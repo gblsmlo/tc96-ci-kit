@@ -1,0 +1,23 @@
+name: main-health
+description: >-
+  Keeps one tracking issue open while the default branch is red: opens it (or comments on it) on a failure, and
+  comments and closes it when CI is green again. A cancelled or skipped run changes nothing. Needs Bun on PATH and
+  `issues: write`; it needs no checkout and no `bun install`.
+inputs:
+  result:
+    description: The result of the CI aggregator job, such as `needs.ci-ok.result`.
+    required: true
+  label:
+    description: The label that marks the tracking issue.
+    default: ci-red
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        RESULT: ${{ inputs.result }}
+        LABEL: ${{ inputs.label }}
+      run: bun "$GITHUB_ACTION_PATH/../../planner/src/ci.ts" main-health --result "$RESULT" --label "$LABEL" --run-url "$RUN_URL"

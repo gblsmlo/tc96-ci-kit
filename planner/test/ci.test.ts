@@ -64,6 +64,8 @@ const io = ({
       outputs.push({ path, text })
     },
     exists: async (path) => existing.includes(path),
+    gh: async () => ({ ok: false, stdout: '', stderr: 'gh is not mocked' }),
+    env: {},
   }
   return { cli, out, err, runs, bases, outputs, configPaths }
 }
