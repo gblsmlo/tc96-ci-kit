@@ -16,6 +16,7 @@ const CONFIG: PlanConfig = {
 
 const ALL_JOBS = [...CORE_JOBS, 'db', 'env-leak', 'workflows']
 const ALL_GROUPS = ['api', 'admin', 'rest']
+const ALL_MATRIX = ALL_GROUPS.map((group) => ({ group, shard: '', name: group }))
 
 const pr = (files: string[], draft = false, ciLabel = true) =>
   planJobs({ files, event: 'pull_request', draft, ciLabel }, WORKSPACES, CONFIG)
@@ -42,6 +43,7 @@ describe('planJobs on a pull request', () => {
       jobs: [...CORE_JOBS],
       scope: 'affected',
       unitGroups: ALL_GROUPS,
+      unitMatrix: ALL_MATRIX,
       reason: 'touched @acme/core',
     })
   })
@@ -210,6 +212,7 @@ describe('planJobs outside a pull request', () => {
       jobs: ALL_JOBS,
       scope: 'all',
       unitGroups: ALL_GROUPS,
+      unitMatrix: ALL_MATRIX,
       reason: 'a push runs every job',
     })
   })
@@ -220,6 +223,86 @@ describe('planJobs outside a pull request', () => {
         jobs: ALL_JOBS,
         scope: 'all',
       })
+  })
+})
+
+const SHARDED: PlanConfig = { ...CONFIG, shards: { api: 3 }, timings: { api: 'ci/timings/api.json' } }
+
+describe('the unit matrix of a plan', () => {
+  const prSharded = (files: string[], draft = false) =>
+    planJobs({ files, event: 'pull_request', draft }, WORKSPACES, SHARDED)
+
+  test('with no shards, one job per group, named after it', () => {
+    expect(pr(['bun.lock']).unitMatrix).toEqual(ALL_MATRIX)
+  })
+
+  test('a sharded group becomes one job per shard, in the order of the groups', () => {
+    expect(prSharded(['bun.lock']).unitMatrix).toEqual([
+      { group: 'api', shard: '1/3', name: 'api 1/3' },
+      { group: 'api', shard: '2/3', name: 'api 2/3' },
+      { group: 'api', shard: '3/3', name: 'api 3/3' },
+      { group: 'admin', shard: '', name: 'admin' },
+      { group: 'rest', shard: '', name: 'rest' },
+    ])
+  })
+
+  test('is empty when no unit test runs', () => {
+    expect(prSharded(['bun.lock'], true)).toMatchObject({ unitGroups: [], unitMatrix: [] })
+  })
+
+  test('leaves out a sharded group the affected tests do not reach', () => {
+    const plan = prSharded(['apps/web/src/app.tsx'])
+    expect(plan.unitGroups).toEqual(['admin', 'rest'])
+    expect(plan.unitMatrix).toEqual([
+      { group: 'admin', shard: '', name: 'admin' },
+      { group: 'rest', shard: '', name: 'rest' },
+    ])
+  })
+})
+
+describe('parseConfig of shards and timings', () => {
+  const base = { jobs: {}, unitGroups: { api: ['@acme/api'], admin: ['@acme/admin'] } }
+
+  test('accepts shards of a unit group and the timings of a sharded group', () => {
+    expect(parseConfig({ ...base, shards: { api: 2, admin: 20 }, timings: { api: 'ci/api.json' } })).toEqual({
+      ...base,
+      shards: { api: 2, admin: 20 },
+      timings: { api: 'ci/api.json' },
+    })
+  })
+
+  test('refuses shards that are not a map, a group the config does not name, or rest', () => {
+    expect(parseConfig({ ...base, shards: [2] })).toBe('"shards" must map a unit group to its number of shards')
+    expect(parseConfig({ ...base, shards: { web: 2 } })).toBe('"web" in "shards" is not a group of "unitGroups"')
+    expect(parseConfig({ jobs: {}, shards: { api: 2 } })).toBe('"api" in "shards" is not a group of "unitGroups"')
+    expect(parseConfig({ ...base, shards: { rest: 2 } })).toBe(
+      '"rest" cannot be sharded: it is not a group of "unitGroups"',
+    )
+  })
+
+  test('refuses shards of a group with more than one workspace', () => {
+    const config = { jobs: {}, unitGroups: { data: ['@acme/db', '@acme/finance'] }, shards: { data: 2 } }
+    expect(parseConfig(config)).toBe('"data" in "shards" must be a group of exactly one workspace')
+  })
+
+  test('refuses a count that is not a whole number from 2 to 20', () => {
+    const message = '"api" needs a whole number of shards from 2 to 20'
+    for (const count of [1, 21, 2.5, '3', null, 0, -2])
+      expect(parseConfig({ ...base, shards: { api: count } })).toBe(message)
+  })
+
+  test('refuses timings that are not a map, for an unsharded group, or a path outside the repository', () => {
+    const shards = { api: 2 }
+    expect(parseConfig({ ...base, shards, timings: 'x' })).toBe(
+      '"timings" must map a sharded group to the path of its timings file',
+    )
+    expect(parseConfig({ ...base, shards, timings: { admin: 'a.json' } })).toBe(
+      '"admin" in "timings" is not a group of "shards"',
+    )
+    expect(parseConfig({ ...base, timings: { api: 'a.json' } })).toBe('"api" in "timings" is not a group of "shards"')
+    const message = '"api" needs a path inside the repository, relative to its root'
+    for (const path of ['', '/abs/a.json', '../a.json', 3])
+      expect(parseConfig({ ...base, shards, timings: { api: path } })).toBe(message)
   })
 })
 

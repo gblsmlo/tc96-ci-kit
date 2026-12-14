@@ -21,24 +21,27 @@ import {
   selectionRules,
   unitGroupNames,
 } from './plan'
-import { readWorkspaces, selectWorkspaces, testCommand, testedWorkspaces } from './select'
+import { readWorkspaces, selectWorkspaces, testCommand, testCommandWith, testedWorkspaces } from './select'
 
 /**
  * The CI entry, the same on a dev machine and on GitHub Actions:
  *   tc96-ci plan  [--base <ref>] [--event <name>] [--draft true|false] [--ci-label true|false] [--skip-label true|false] [--config <path>] [--github-output]
- *   tc96-ci unit  --scope all|affected|none [--group <name>] [--base <ref>] [--config <path>]
+ *   tc96-ci unit  --scope all|affected|none [--group <name> [--shard <K/N>]] [--base <ref>] [--config <path>]
+ *   tc96-ci timings --group <name> [--config <path>]
  *   tc96-ci local [--base <ref>] [--config <path>]
  *   tc96-ci match --job <name> [--base <ref>] [--event <name>] [--config <path>] [--github-output]
  * `plan` prints which jobs a change runs, the unit scope and the unit groups (`--github-output` writes them as the
- * `jobs`, `scope` and `unit_groups` step outputs); `unit` runs the unit tests of a scope, or with `--group` only those
- * of one unit group of the config; `local` runs, in order, every job the plan of the current change selects, unit once
+ * `jobs`, `scope`, `unit_groups` and `unit_matrix` step outputs); `unit` runs the unit tests of a scope, or with
+ * `--group` only those of one unit group of the config, and with `--shard K/N` only shard K of the N the config's
+ * `shards` gives that group; `timings` runs a sharded group's tests and has Bun write the group's timings file; `local` runs, in order, every job the plan of the current change selects, unit once
  * per planned group, so a workflow can be proven before it is pushed. `match` decides whether an on-demand job of the
  * config (`onDemand`) runs: always on a manual run, on a pull request only when a changed file matches its globs
  * (`--github-output` writes `run` and `reason`). The config is `.github/ci/plan.json` unless `--config` names another.
  */
 export const CI_USAGE = [
   'Usage: tc96-ci plan [--base <ref>] [--event <name>] [--draft true|false] [--ci-label true|false] [--skip-label true|false] [--config <path>] [--github-output]',
-  '       tc96-ci unit --scope all|affected|none [--group <name>] [--base <ref>] [--config <path>]',
+  '       tc96-ci unit --scope all|affected|none [--group <name> [--shard <K/N>]] [--base <ref>] [--config <path>]',
+  '       tc96-ci timings --group <name> [--config <path>]',
   '       tc96-ci local [--base <ref>] [--config <path>]',
   '       tc96-ci match --job <name> [--base <ref>] [--event <name>] [--config <path>] [--github-output]',
 ].join('\n')
@@ -52,6 +55,7 @@ export type CiIo = CliIo & {
   /** The file GitHub Actions reads step outputs from (`GITHUB_OUTPUT`), when the run is on Actions. */
   githubOutput: string | undefined
   appendOutput: (path: string, text: string) => Promise<void>
+  exists: (path: string) => Promise<boolean>
 }
 
 type Args = {
@@ -62,6 +66,7 @@ type Args = {
   skipLabel: boolean
   scope?: string
   group?: string
+  shard?: string
   job?: string
   config: string
   githubOutput: boolean
@@ -75,6 +80,7 @@ const VALUE_FLAGS = [
   '--skip-label',
   '--scope',
   '--group',
+  '--shard',
   '--job',
   '--config',
 ] as const
@@ -102,6 +108,7 @@ const parseArgs = (args: string[]): Args | string => {
     else if (arg === '--event') parsed.event = value
     else if (arg === '--scope') parsed.scope = value
     else if (arg === '--group') parsed.group = value
+    else if (arg === '--shard') parsed.shard = value
     else if (arg === '--job') parsed.job = value
     else if (arg === '--config') parsed.config = value
     else if (value !== 'true' && value !== 'false') return `${arg} takes true or false`
@@ -145,18 +152,18 @@ const plan = async (args: Args, io: CiIo): Promise<number> => {
     jobs: JSON.stringify(result.jobs),
     scope: result.scope,
     unit_groups: JSON.stringify(result.unitGroups),
+    unit_matrix: JSON.stringify(result.unitMatrix),
   })
 }
 
 /** The tests of one unit group within the scope: for `affected`, the affected selection intersected with the group. */
-const unitGroup = async (args: Args, group: string, io: CiIo): Promise<number> => {
-  const config = await readPlanConfig(io)
-  if (typeof config === 'number') return config
-  const groups = unitGroupNames(config)
-  if (!groups.includes(group)) {
-    io.error(`unknown unit group: ${group} (groups: ${groups.join(', ')})`)
-    return 1
-  }
+const unitGroup = async (
+  args: Args,
+  group: string,
+  io: CiIo,
+  config: PlanConfig,
+  flags: string[] = [],
+): Promise<number> => {
   if (args.scope === 'none') {
     io.log('no unit test for this change')
     return 0
@@ -172,7 +179,10 @@ const unitGroup = async (args: Args, group: string, io: CiIo): Promise<number> =
     tested = testedWorkspaces(selectWorkspaces(files, workspaces, selectionRules(config)), workspaces)
   }
   const members = tested.filter((name) => groupOf(name, config) === group).sort()
-  const command = testCommand({ all: false, withDependents: [], alone: members })
+  const command =
+    flags.length > 0
+      ? members.length > 0 && testCommandWith(members, flags)
+      : testCommand({ all: false, withDependents: [], alone: members })
   if (!command) {
     io.log(`unit group ${group}: nothing to test (scope ${args.scope})`)
     return 0
@@ -181,17 +191,76 @@ const unitGroup = async (args: Args, group: string, io: CiIo): Promise<number> =
   return io.run(command, io.root)
 }
 
+const knownGroup = (group: string, config: PlanConfig, io: CiIo): boolean => {
+  const groups = unitGroupNames(config)
+  if (groups.includes(group)) return true
+  io.error(`unknown unit group: ${group} (groups: ${groups.join(', ')})`)
+  return false
+}
+
+const timingsFile = (group: string, config: PlanConfig, io: CiIo): string | undefined => {
+  const path = config.timings?.[group]
+  return path === undefined ? undefined : join(io.root, path)
+}
+
+/** The flags of one shard of a group, checked against the config's `shards`, with its timings file when it has one. */
+const shardFlags = async (shard: string, group: string, config: PlanConfig, io: CiIo): Promise<string[] | number> => {
+  const count = config.shards?.[group]
+  if (count === undefined) {
+    io.error(`unit group ${group} has no "shards" in the config`)
+    return 1
+  }
+  const [, k, n] = /^(\d+)\/(\d+)$/.exec(shard) ?? []
+  if (k === undefined || n === undefined || Number(n) !== count || Number(k) < 1 || Number(k) > count) {
+    io.error(`--shard must be K/${count} with K from 1 to ${count} (got ${shard})`)
+    return 1
+  }
+  const flags = [`--shard=${shard}`]
+  const timings = timingsFile(group, config, io)
+  if (timings === undefined) return flags
+  if (await io.exists(timings)) return [...flags, `--timings=${timings}`]
+  io.error(`warning: ${timings} does not exist; the shards split by file count`)
+  return flags
+}
+
 const unit = async (args: Args, io: CiIo): Promise<number> => {
   if (args.scope !== 'all' && args.scope !== 'affected' && args.scope !== 'none') {
     io.error('unit needs --scope all, affected or none')
     return 1
   }
-  if (args.group !== undefined) return unitGroup(args, args.group, io)
+  if (args.shard !== undefined && args.group === undefined) {
+    io.error('--shard needs --group')
+    return 1
+  }
+  if (args.group !== undefined) {
+    const config = await readPlanConfig(io)
+    if (typeof config === 'number') return config
+    if (!knownGroup(args.group, config, io)) return 1
+    if (args.shard === undefined) return unitGroup(args, args.group, io, config)
+    const flags = await shardFlags(args.shard, args.group, config, io)
+    return typeof flags === 'number' ? flags : unitGroup(args, args.group, io, config, flags)
+  }
   // Not the root `test` script: without `--no-exit-on-error` its first failing workspace hides the failures of the rest.
   if (args.scope === 'all') return io.run(ALL_TESTS, io.root)
   if (args.scope === 'affected') return affectedMain(['--base', args.base], io)
   io.log('no unit test for this change')
   return 0
+}
+
+const timings = async (args: Args, io: CiIo): Promise<number> => {
+  if (args.group === undefined) {
+    io.error('timings needs --group <name>')
+    return 1
+  }
+  const config = await readPlanConfig(io)
+  if (typeof config === 'number') return config
+  if (!knownGroup(args.group, config, io)) return 1
+  const file = timingsFile(args.group, config, io)
+  if (file === undefined) {
+    io.error(`unit group ${args.group} has no "timings" path in the config`)
+    return 1
+  }
+  return unitGroup({ ...args, scope: 'all' }, args.group, io, config, [`--timings=${file}`, '--update-timings'])
 }
 
 const local = async (args: Args, io: CiIo): Promise<number> => {
@@ -269,7 +338,7 @@ const writeOutputs = async (io: CiIo, outputs: Record<string, string | number | 
   return 0
 }
 
-const COMMANDS = { plan, unit, local, match } as const
+const COMMANDS = { plan, unit, timings, local, match } as const
 
 /** Exit codes: the jobs' own; 1 for bad arguments or a bad config; 2 when git cannot list the change. */
 export const ciMain = async (args: string[], io: CiIo): Promise<number> => {
@@ -297,5 +366,6 @@ if (import.meta.main)
       scripts: async (root) => Object.keys((await Bun.file(join(root, 'package.json')).json()).scripts ?? {}),
       githubOutput: process.env.GITHUB_OUTPUT,
       appendOutput: appendFile,
+      exists: (path) => Bun.file(path).exists(),
     }),
   )

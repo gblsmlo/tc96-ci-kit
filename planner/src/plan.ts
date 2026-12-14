@@ -19,7 +19,9 @@ export const REST_GROUP = 'rest'
  * that skips the build and the tests of a pull request, unless a changed file matches one of its `unless` globs.
  * `documents`, `readers` and `repositoryWide` are the selection rules (see `SelectionRules`; `selectionRules` applies
  * their defaults). `rootRunners` maps a workspace to why its tests run from the repository root; selection does not
- * use it, it is kept for a project's own test that every path a test reads is covered.
+ * use it, it is kept for a project's own test that every path a test reads is covered. `shards` maps a unit group to the
+ * number of CI jobs its test files are split across (2 to 20). `timings` maps a sharded group to the path, from the
+ * repository root, of the committed JSON of per-file durations that balances its shards.
  */
 export type PlanConfig = {
   jobs: Record<string, string[]>
@@ -31,6 +33,8 @@ export type PlanConfig = {
   readers?: Record<string, string[]>
   repositoryWide?: string[]
   rootRunners?: Record<string, string>
+  shards?: Record<string, number>
+  timings?: Record<string, string>
 }
 
 /**
@@ -43,9 +47,18 @@ export type PlanInput = { files: string[]; event: string; draft: boolean; ciLabe
 /**
  * The jobs one CI run executes, the scope of the unit tests (`all` runs every test, `affected` only those of the
  * changed workspaces, their dependents and their readers, `none` runs no unit test), and the unit groups that have a
- * test to run in that scope.
+ * test to run in that scope. `unitMatrix` lists the unit jobs of those groups, one per shard of a sharded group.
  */
-export type Plan = { jobs: string[]; scope: 'all' | 'affected' | 'none'; unitGroups: string[]; reason: string }
+export type Plan = {
+  jobs: string[]
+  scope: 'all' | 'affected' | 'none'
+  unitGroups: string[]
+  unitMatrix: UnitJob[]
+  reason: string
+}
+
+/** One unit job of the CI matrix: a whole group (`shard` empty) or one shard `K/N` of a sharded group. */
+export type UnitJob = { group: string; shard: string; name: string }
 
 const CI_LABEL = 'ci'
 
@@ -97,6 +110,41 @@ const parseRootRunners = (rootRunners: unknown): Record<string, string> | string
   return rootRunners as Record<string, string>
 }
 
+const MIN_SHARDS = 2
+const MAX_SHARDS = 20
+
+const parseShards = (
+  shards: unknown,
+  unitGroups: Record<string, string[]> | undefined,
+): Record<string, number> | string => {
+  if (typeof shards !== 'object' || shards === null || Array.isArray(shards))
+    return '"shards" must map a unit group to its number of shards'
+  for (const [group, count] of Object.entries(shards)) {
+    if (group === REST_GROUP) return `"${REST_GROUP}" cannot be sharded: it is not a group of "unitGroups"`
+    if (!Object.hasOwn(unitGroups ?? {}, group)) return `"${group}" in "shards" is not a group of "unitGroups"`
+    // A sharded run cannot use `--sequential` (Bun then drops `--shard`), and one timings file is keyed by the paths of
+    // one workspace's test files.
+    if (unitGroups![group]!.length !== 1) return `"${group}" in "shards" must be a group of exactly one workspace`
+    if (!Number.isInteger(count) || (count as number) < MIN_SHARDS || (count as number) > MAX_SHARDS)
+      return `"${group}" needs a whole number of shards from ${MIN_SHARDS} to ${MAX_SHARDS}`
+  }
+  return shards as Record<string, number>
+}
+
+const parseTimings = (
+  timings: unknown,
+  shards: Record<string, number> | undefined,
+): Record<string, string> | string => {
+  if (typeof timings !== 'object' || timings === null || Array.isArray(timings))
+    return '"timings" must map a sharded group to the path of its timings file'
+  for (const [group, path] of Object.entries(timings)) {
+    if (!Object.hasOwn(shards ?? {}, group)) return `"${group}" in "timings" is not a group of "shards"`
+    if (typeof path !== 'string' || path === '' || path.startsWith('/') || path.split('/').includes('..'))
+      return `"${group}" needs a path inside the repository, relative to its root`
+  }
+  return timings as Record<string, string>
+}
+
 const parseSkip = (skip: unknown): PlanConfig['skip'] | string => {
   if (typeof skip !== 'object' || skip === null || Array.isArray(skip))
     return '"skip" must be an object with "label" and "unless"'
@@ -111,7 +159,19 @@ const parseSkip = (skip: unknown): PlanConfig['skip'] | string => {
 /** Reads the config file (`.github/ci/plan.json`), or returns why it is not a valid config. */
 export const parseConfig = (raw: unknown): PlanConfig | string => {
   if (typeof raw !== 'object' || raw === null || !('jobs' in raw)) return 'the config needs a "jobs" object'
-  const { jobs, unlabeled, unitGroups, onDemand, skip, documents, readers, repositoryWide, rootRunners } = raw as {
+  const {
+    jobs,
+    unlabeled,
+    unitGroups,
+    onDemand,
+    skip,
+    documents,
+    readers,
+    repositoryWide,
+    rootRunners,
+    shards,
+    timings,
+  } = raw as {
     jobs: unknown
     unlabeled?: unknown
     unitGroups?: unknown
@@ -121,6 +181,8 @@ export const parseConfig = (raw: unknown): PlanConfig | string => {
     readers?: unknown
     repositoryWide?: unknown
     rootRunners?: unknown
+    shards?: unknown
+    timings?: unknown
   }
   if (typeof jobs !== 'object' || jobs === null || Array.isArray(jobs)) return '"jobs" must map a job to its globs'
   for (const [name, globs] of Object.entries(jobs)) {
@@ -168,6 +230,16 @@ export const parseConfig = (raw: unknown): PlanConfig | string => {
     if (typeof parsed === 'string') return parsed
     config.rootRunners = parsed
   }
+  if (shards !== undefined) {
+    const parsed = parseShards(shards, config.unitGroups)
+    if (typeof parsed === 'string') return parsed
+    config.shards = parsed
+  }
+  if (timings !== undefined) {
+    const parsed = parseTimings(timings, config.shards)
+    if (typeof parsed === 'string') return parsed
+    config.timings = parsed
+  }
   return config
 }
 
@@ -184,6 +256,17 @@ export const unitGroupNames = (config: PlanConfig): string[] => [...Object.keys(
 /** The unit group that runs a workspace's tests. */
 export const groupOf = (name: string, config: PlanConfig): string =>
   Object.entries(config.unitGroups ?? {}).find(([, names]) => names.includes(name))?.[0] ?? REST_GROUP
+
+/** The unit jobs of the groups, in order: a sharded group becomes one job per shard. */
+export const unitMatrix = (groups: string[], config: PlanConfig): UnitJob[] =>
+  groups.flatMap((group) => {
+    const count = config.shards?.[group]
+    if (count === undefined) return [{ group, shard: '', name: group }]
+    return Array.from({ length: count }, (_, i) => {
+      const shard = `${i + 1}/${count}`
+      return { group, shard, name: `${group} ${shard}` }
+    })
+  })
 
 const matchesAny = (files: string[], patterns: string[]): boolean =>
   patterns.some((pattern) => {
@@ -203,7 +286,7 @@ const matchesAny = (files: string[], patterns: string[]): boolean =>
  * tested workspaces for `affected`, none for `none`. A pull request with the skip label of `skip` runs only the
  * `unlabeled` repository jobs its files match, unless it carries the `ci` label or changes a file of `skip.unless`.
  */
-export const planJobs = (input: PlanInput, workspaces: Workspace[], config: PlanConfig): Plan => {
+const decide = (input: PlanInput, workspaces: Workspace[], config: PlanConfig): Omit<Plan, 'unitMatrix'> => {
   const repositoryJobs = Object.keys(config.jobs).sort()
   const allGroups = unitGroupNames(config)
   if (input.event !== 'pull_request')
@@ -246,6 +329,12 @@ export const planJobs = (input: PlanInput, workspaces: Workspace[], config: Plan
     unitGroups: allGroups.filter((group) => tested.some((name) => groupOf(name, config) === group)),
     reason: `touched ${selection.withDependents.join(', ') || 'no workspace'}${label}`,
   }
+}
+
+/** `decide`'s plan with its unit matrix. */
+export const planJobs = (input: PlanInput, workspaces: Workspace[], config: PlanConfig): Plan => {
+  const decided = decide(input, workspaces, config)
+  return { ...decided, unitMatrix: unitMatrix(decided.unitGroups, config) }
 }
 
 /** Whether an on-demand job runs, and why. */
