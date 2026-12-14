@@ -19,7 +19,18 @@ const WORKSPACES: Workspace[] = [
   { dir: 'apps/api', name: '@acme/api' },
 ]
 
-const io = (files: string[] | { error: string }, exitCode = 0, config: unknown = { jobs: {}, repositoryWide: REPOSITORY_WIDE }) => {
+const WITH_DEPENDENTS: Workspace[] = [
+  { dir: 'packages/core', name: '@acme/core' },
+  { dir: 'apps/api', name: '@acme/api', dependencies: ['@acme/core'] },
+  { dir: 'apps/web', name: '@acme/web', dependencies: ['@acme/core'] },
+]
+
+const io = (
+  files: string[] | { error: string },
+  exitCode = 0,
+  config: unknown = { jobs: {}, repositoryWide: REPOSITORY_WIDE },
+  workspaces: Workspace[] = WORKSPACES,
+) => {
   const out: string[] = []
   const err: string[] = []
   const runs: { command: string[]; cwd: string }[] = []
@@ -37,7 +48,7 @@ const io = (files: string[] | { error: string }, exitCode = 0, config: unknown =
       bases.push(base)
       return files
     },
-    workspaces: async () => WORKSPACES,
+    workspaces: async () => workspaces,
     readConfig: async (_root, path) => {
       configPaths.push(path)
       return config === null ? undefined : config
@@ -96,6 +107,71 @@ describe('main', () => {
   test('exits 1 on an unknown argument or a --base without a value', async () => {
     expect(await main(['--changed'], io([]).cli)).toBe(1)
     expect(await main(['--base'], io([]).cli)).toBe(1)
+  })
+})
+
+describe('main with --exclude', () => {
+  const NO_RULES = { jobs: {} }
+  const PREFIX = 'bun run --sequential --no-exit-on-error'
+
+  test('drops the excluded workspace from an affected selection and says so', async () => {
+    const { cli, out, runs } = io(['packages/core/src/a.ts', 'apps/api/src/a.ts'], 0, NO_RULES, WORKSPACES)
+    expect(await main(['--exclude', '@acme/api'], cli)).toBe(0)
+    expect(runs[0]?.command.join(' ')).toBe(`${PREFIX} --filter @acme/core test`)
+    expect(out).toContain('excluding @acme/api (left to CI)')
+  })
+
+  test('tests every workspace but the excluded ones for an all selection', async () => {
+    const { cli, runs } = io(['bunfig.toml'], 0, NO_RULES, WITH_DEPENDENTS)
+    await main(['--exclude', '@acme/api'], cli)
+    expect(runs[0]?.command.join(' ')).toBe(`${PREFIX} --filter @acme/core --filter @acme/web test`)
+    expect(runs[0]?.command).not.toContain('*')
+  })
+
+  test('removes a dependent that ... would have pulled in', async () => {
+    const without = io(['packages/core/src/a.ts'], 0, NO_RULES, WITH_DEPENDENTS)
+    await main([], without.cli)
+    expect(without.runs[0]?.command).toContain('...@acme/core')
+    const excluded = io(['packages/core/src/a.ts'], 0, NO_RULES, WITH_DEPENDENTS)
+    await main(['--exclude', '@acme/api'], excluded.cli)
+    expect(excluded.runs[0]?.command.join(' ')).toBe(`${PREFIX} --filter @acme/core --filter @acme/web test`)
+  })
+
+  test('keeps the dependents of an excluded workspace the change touched', async () => {
+    const { cli, runs } = io(['apps/api/src/a.ts'], 0, NO_RULES, [
+      ...WITH_DEPENDENTS,
+      { dir: 'apps/admin', name: '@acme/admin', dependencies: ['@acme/api'] },
+    ])
+    await main(['--exclude', '@acme/api'], cli)
+    expect(runs[0]?.command.join(' ')).toBe(`${PREFIX} --filter @acme/admin test`)
+  })
+
+  test('runs nothing and exits 0 when everything is excluded', async () => {
+    const { cli, out, runs } = io(['apps/api/src/a.ts'], 0, NO_RULES)
+    expect(await main(['--exclude', '@acme/api'], cli)).toBe(0)
+    expect(runs).toEqual([])
+    expect(out).toContain('nothing to test')
+    const all = io(['bunfig.toml'], 0, NO_RULES)
+    expect(await main(['--exclude', '@acme/api', '--exclude', '@acme/core'], all.cli)).toBe(0)
+    expect(all.runs).toEqual([])
+  })
+
+  test('exits 2 and lists the valid names for an unknown workspace', async () => {
+    const { cli, err, runs, bases } = io(['apps/api/src/a.ts'])
+    expect(await main(['--exclude', '@acme/nope'], cli)).toBe(2)
+    expect(runs).toEqual([])
+    expect(bases).toEqual([])
+    expect(err[0]).toContain('@acme/nope')
+    expect(err[1]).toContain('@acme/api, @acme/core')
+  })
+
+  test('accepts the flag more than once, and exits 1 without a value', async () => {
+    const { cli, out, runs } = io(['bunfig.toml'], 0, NO_RULES, WITH_DEPENDENTS)
+    await main(['--exclude', '@acme/api', '--exclude', '@acme/web', '--dry-run'], cli)
+    expect(runs).toEqual([])
+    expect(out).toContain('excluding @acme/api, @acme/web (left to CI)')
+    expect(out.at(-1)).toBe(`${PREFIX} --filter @acme/core test`)
+    expect(await main(['--exclude'], io([]).cli)).toBe(1)
   })
 })
 
