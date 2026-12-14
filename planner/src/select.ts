@@ -113,5 +113,15 @@ export const testCommand = (selection: Selection): string[] | null => {
         ...selection.alone.flatMap((name) => ['--filter', name]),
       ]
   if (filters.length === 0) return null
-  return ['bun', 'run', '--sequential', '--no-exit-on-error', ...filters, 'test']
+  return [...TEST_PREFIX, ...filters, 'test']
 }
+
+const TEST_PREFIX = ['bun', 'run', '--sequential', '--no-exit-on-error']
+
+/**
+ * The `bun run` command that tests exactly the named workspaces, one `--filter <name>` each, or `null` for none. It is
+ * how an exclusion is applied: `--filter '...<name>'` pulls in every dependent of `name`, so it could bring back an
+ * excluded workspace that depends on a kept one.
+ */
+export const testCommandFor = (names: string[]): string[] | null =>
+  names.length === 0 ? null : [...TEST_PREFIX, ...names.flatMap((name) => ['--filter', name]), 'test']

@@ -5,13 +5,13 @@ rules and a short caller.
 
 | Layer | Trigger | Blocks | Lives here | Lives in each project |
 | --- | --- | --- | --- | --- |
-| L0 Local hooks | commit, push | the author's machine | base Lefthook config | `lefthook.yml` with `remotes:`, `ci:*` scripts |
+| L0 Local hooks | commit, push | the author's machine | `hooks/lefthook.yml`, `tc96-affected --exclude` | `lefthook.yml` with `extends`, the `ci:*` scripts |
 | L1 Pull request | push to a PR | merge, through `ci-ok` | reusable `pr.yml`, `setup` action, `actions/plan` and the planner | `.github/ci/plan.json`, a short `ci.yml` |
 | L2 Merge queue | `merge_group` | merge | the same `pr.yml` | nothing extra |
 | L3 Main and nightly | push to main, schedule | release | reusable `main.yml`, `nightly.yml` | the triggers |
 | L4 Release | tag or promotion | production | reusable `release.yml` | release config |
 
-Only the baseline tooling exists today. Each layer lands in its own pull request, in the order above, after the
+L0 and the L1 planner and actions exist today; `pr.yml` and the later layers do not yet. Each layer lands in its own pull request, in the order above, after the
 project it serves has a green default branch.
 
 ## `ci-ok`
@@ -94,7 +94,12 @@ Two bins, both run from anywhere inside the repository (the root is the git top 
 
 - `tc96-ci plan|unit|local|match`: the CI entry. `plan` prints the jobs, the unit scope and the unit groups, and with
   `--github-output` writes them as step outputs; `--config <path>` reads another file.
-- `tc96-affected [--base <ref>] [--dry-run]`: the tests of what the branch affects, with the same rules.
+- `tc96-affected [--base <ref>] [--exclude <workspace>]... [--dry-run]`: the tests of what the branch affects, with the
+  same rules. `--exclude` leaves a slow workspace to CI: it is dropped after the selection, and the summary says
+  `excluding <name> (left to CI)`. The command then lists the tested workspaces one `--filter <name>` each, because
+  `--filter '...<name>'` would pull an excluded dependent back in; a dependent of an excluded workspace the change
+  touched is still tested. When nothing is left it prints so and exits 0. An unknown name exits 2 and lists the valid
+  ones.
 
 A project installs it as a dev dependency, pinned by commit:
 
@@ -129,6 +134,39 @@ A project installs it as a dev dependency, pinned by commit:
     if: contains(fromJSON(needs.plan.outputs.jobs), 'unit')
     # ...
 ```
+
+## Local hooks (L0)
+
+`hooks/lefthook.yml` is the base [Lefthook](https://lefthook.dev) config. A project extends it from the installed
+package, so the hooks are pinned by the same commit as the planner.
+
+- On commit: `ci:staged`, and the files it fixes are staged again (`stage_fixed`).
+- On push: `ci:static`, then `ci:affected`. The push hooks run one after the other, so a failed static check stops the
+  tests.
+
+The base file only calls the project's own root scripts, the way the CI jobs call `ci:<job>`. A project defines three:
+
+```json
+{
+  "scripts": {
+    "prepare": "lefthook install",
+    "ci:staged": "biome check --write --staged --no-errors-on-unmatched",
+    "ci:static": "bun run lint && bunx tsc --noEmit",
+    "ci:affected": "tc96-affected --base origin/main --exclude @acme/api"
+  }
+}
+```
+
+Install it with `lefthook` as a dev dependency, a `lefthook.yml` that extends the base, and the `prepare` script above
+(it installs the hooks on `bun install`):
+
+```yaml
+extends:
+  - node_modules/@tc96/ci-kit/hooks/lefthook.yml
+```
+
+Skip the hooks with `LEFTHOOK=0 git commit`, or `git commit --no-verify` and `git push --no-verify`. A repository with
+`core.hooksPath` set needs `lefthook install --force`, because Lefthook refuses a custom hooks path otherwise.
 
 ## Versioning
 

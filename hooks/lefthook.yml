@@ -1,0 +1,16 @@
+# Base Lefthook config of tc96-ci-kit. A project extends it and defines the root scripts ci:staged, ci:static and
+# ci:affected. Skip every hook with LEFTHOOK=0 or git commit/push --no-verify.
+pre-commit:
+  commands:
+    staged:
+      run: bun run ci:staged
+      stage_fixed: true
+pre-push:
+  piped: true
+  commands:
+    static:
+      priority: 1
+      run: bun run ci:static
+    affected:
+      priority: 2
+      run: bun run ci:affected
