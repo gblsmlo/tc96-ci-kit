@@ -24,6 +24,7 @@ type Setup = {
   githubOutput?: string
   exitCodes?: number[]
   scripts?: string[]
+  existing?: string[]
 }
 
 const io = ({
@@ -32,6 +33,7 @@ const io = ({
   githubOutput,
   exitCodes = [],
   scripts = ['ci:static', 'ci:typecheck', 'ci:unit', 'ci:env-leak'],
+  existing = [],
 }: Setup) => {
   const out: string[] = []
   const err: string[] = []
@@ -61,6 +63,7 @@ const io = ({
     appendOutput: async (path, text) => {
       outputs.push({ path, text })
     },
+    exists: async (path) => existing.includes(path),
   }
   return { cli, out, err, runs, bases, outputs, configPaths }
 }
@@ -74,17 +77,18 @@ describe('ci plan', () => {
       jobs: [...CORE_JOBS, 'env-leak'],
       scope: 'affected',
       unitGroups: ['rest'],
+      unitMatrix: [{ group: 'rest', shard: '', name: 'rest' }],
       reason: 'touched @acme/admin',
     })
   })
 
-  test('writes the jobs, the scope and the unit groups as step outputs on GitHub Actions', async () => {
+  test('writes the jobs, the scope, the unit groups and the unit matrix as step outputs on GitHub Actions', async () => {
     const t = io({ files: ['README.md'], githubOutput: '/runner/output' })
     expect(await ciMain(['plan', '--event', 'push', '--github-output'], t.cli)).toBe(0)
     expect(t.outputs).toEqual([
       {
         path: '/runner/output',
-        text: `jobs=${JSON.stringify([...CORE_JOBS, 'env-leak'])}\nscope=all\nunit_groups=["rest"]\n`,
+        text: `jobs=${JSON.stringify([...CORE_JOBS, 'env-leak'])}\nscope=all\nunit_groups=["rest"]\nunit_matrix=[{"group":"rest","shard":"","name":"rest"}]\n`,
       },
     ])
   })
@@ -93,14 +97,14 @@ describe('ci plan', () => {
     const t = io({ files: ['packages/core/src/rules.ts'], config: GROUPED, githubOutput: '/runner/output' })
     expect(await ciMain(['plan', '--github-output'], t.cli)).toBe(0)
     expect(t.outputs[0]!.text).toBe(
-      `jobs=${JSON.stringify([...CORE_JOBS])}\nscope=affected\nunit_groups=["api","rest"]\n`,
+      `jobs=${JSON.stringify([...CORE_JOBS])}\nscope=affected\nunit_groups=["api","rest"]\nunit_matrix=[{"group":"api","shard":"","name":"api"},{"group":"rest","shard":"","name":"rest"}]\n`,
     )
   })
 
   test('writes no unit group when no unit test runs', async () => {
     const t = io({ files: ['README.md'], config: GROUPED, githubOutput: '/runner/output' })
     expect(await ciMain(['plan', '--github-output'], t.cli)).toBe(0)
-    expect(t.outputs[0]!.text).toBe('jobs=["static"]\nscope=none\nunit_groups=[]\n')
+    expect(t.outputs[0]!.text).toBe('jobs=["static"]\nscope=none\nunit_groups=[]\nunit_matrix=[]\n')
   })
 
   test('a draft pull request plans the format check only', async () => {
@@ -231,6 +235,112 @@ describe('ci unit', () => {
       expect(await ciMain(args, t.cli)).toBe(1)
       expect(t.err).toEqual(['unit needs --scope all, affected or none'])
     }
+  })
+})
+
+const SHARDED = { ...GROUPED, shards: { api: 3 }, timings: { api: 'ci/timings/api.json' } }
+const TIMINGS = '/repo/ci/timings/api.json'
+
+describe('ci unit --shard', () => {
+  test('runs one shard of the group, with its timings file when it exists', async () => {
+    const t = io({ config: SHARDED, existing: [TIMINGS] })
+    expect(await ciMain(['unit', '--scope', 'all', '--group', 'api', '--shard', '2/3'], t.cli)).toBe(0)
+    expect(t.runs).toEqual([['bun', 'run', '--filter', '@acme/api', 'test', '--shard=2/3', `--timings=${TIMINGS}`]])
+    expect(t.err).toEqual([])
+  })
+
+  test('warns once and runs without timings when the file does not exist', async () => {
+    const t = io({ config: SHARDED })
+    expect(await ciMain(['unit', '--scope', 'all', '--group', 'api', '--shard', '2/3'], t.cli)).toBe(0)
+    expect(t.runs).toEqual([['bun', 'run', '--filter', '@acme/api', 'test', '--shard=2/3']])
+    expect(t.err).toEqual([`warning: ${TIMINGS} does not exist; the shards split by file count`])
+  })
+
+  test('a sharded group with no timings path runs with the shard flag only', async () => {
+    const t = io({ config: { ...SHARDED, timings: undefined } })
+    expect(await ciMain(['unit', '--scope', 'all', '--group', 'api', '--shard', '1/3'], t.cli)).toBe(0)
+    expect(t.runs).toEqual([['bun', 'run', '--filter', '@acme/api', 'test', '--shard=1/3']])
+    expect(t.err).toEqual([])
+  })
+
+  test('refuses --shard without --group', async () => {
+    const t = io({ config: SHARDED })
+    expect(await ciMain(['unit', '--scope', 'all', '--shard', '1/3'], t.cli)).toBe(1)
+    expect(t.err).toEqual(['--shard needs --group'])
+    expect(t.runs).toEqual([])
+  })
+
+  test('refuses a group the config does not shard', async () => {
+    const t = io({ config: SHARDED })
+    expect(await ciMain(['unit', '--scope', 'all', '--group', 'admin', '--shard', '1/2'], t.cli)).toBe(1)
+    expect(t.err).toEqual(['unit group admin has no "shards" in the config'])
+    expect(t.runs).toEqual([])
+  })
+
+  test('refuses a count that is not the configured one, and a shard outside 1..N', async () => {
+    for (const shard of ['1/2', '0/3', '4/3', '2', 'a/3']) {
+      const t = io({ config: SHARDED })
+      expect(await ciMain(['unit', '--scope', 'all', '--group', 'api', '--shard', shard], t.cli)).toBe(1)
+      expect(t.err).toEqual([`--shard must be K/3 with K from 1 to 3 (got ${shard})`])
+      expect(t.runs).toEqual([])
+    }
+  })
+
+  test('with scope none runs nothing', async () => {
+    const t = io({ config: SHARDED })
+    expect(await ciMain(['unit', '--scope', 'none', '--group', 'api', '--shard', '1/3'], t.cli)).toBe(0)
+    expect(t.runs).toEqual([])
+  })
+})
+
+describe('ci timings', () => {
+  test('runs the whole group at scope all with Bun writing the timings file', async () => {
+    const t = io({ config: SHARDED })
+    expect(await ciMain(['timings', '--group', 'api'], t.cli)).toBe(0)
+    expect(t.runs).toEqual([
+      ['bun', 'run', '--filter', '@acme/api', 'test', `--timings=${TIMINGS}`, '--update-timings'],
+    ])
+  })
+
+  test('refuses a group with no timings path, an unknown group and a missing group', async () => {
+    const cases: [string[], string][] = [
+      [['timings', '--group', 'admin'], 'unit group admin has no "timings" path in the config'],
+      [['timings', '--group', 'web'], 'unknown unit group: web (groups: api, admin, rest)'],
+      [['timings'], 'timings needs --group <name>'],
+    ]
+    for (const [args, message] of cases) {
+      const t = io({ config: SHARDED })
+      expect(await ciMain(args, t.cli)).toBe(1)
+      expect(t.err).toEqual([message])
+      expect(t.runs).toEqual([])
+    }
+  })
+})
+
+describe('ci plan with shards', () => {
+  test('writes one unit_matrix entry per shard as a step output', async () => {
+    const t = io({ files: ['bun.lock'], config: SHARDED, githubOutput: '/runner/output' })
+    expect(await ciMain(['plan', '--github-output'], t.cli)).toBe(0)
+    expect(t.outputs[0]!.text).toContain('unit_groups=["api","admin","rest"]\n')
+    const matrix = t.outputs[0]!.text.match(/^unit_matrix=(.*)$/m)![1]!
+    expect(JSON.parse(matrix)).toEqual([
+      { group: 'api', shard: '1/3', name: 'api 1/3' },
+      { group: 'api', shard: '2/3', name: 'api 2/3' },
+      { group: 'api', shard: '3/3', name: 'api 3/3' },
+      { group: 'admin', shard: '', name: 'admin' },
+      { group: 'rest', shard: '', name: 'rest' },
+    ])
+  })
+
+  test('local runs a sharded group once, unsharded', async () => {
+    const t = io({ files: ['bun.lock'], config: SHARDED })
+    expect(await ciMain(['local'], t.cli)).toBe(0)
+    const unitRuns = t.runs.filter((command) => command.includes('ci:unit'))
+    expect(unitRuns.map((command) => command.slice(-2))).toEqual([
+      ['--group', 'api'],
+      ['--group', 'admin'],
+      ['--group', 'rest'],
+    ])
   })
 })
 

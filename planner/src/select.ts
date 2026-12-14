@@ -125,3 +125,15 @@ const TEST_PREFIX = ['bun', 'run', '--sequential', '--no-exit-on-error']
  */
 export const testCommandFor = (names: string[]): string[] | null =>
   names.length === 0 ? null : [...TEST_PREFIX, ...names.flatMap((name) => ['--filter', name]), 'test']
+
+/**
+ * The `bun run` command that tests the named workspaces with extra `bun test` flags. Verified on Bun 1.5: the flags go
+ * straight after `test`, no `--` needed, but `--sequential` makes `bun run --filter` drop them, so it is left out.
+ */
+export const testCommandWith = (names: string[], flags: string[]): string[] => [
+  'bun',
+  'run',
+  ...names.flatMap((name) => ['--filter', name]),
+  'test',
+  ...flags,
+]

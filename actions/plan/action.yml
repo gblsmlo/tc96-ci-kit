@@ -26,6 +26,11 @@ outputs:
   unit_groups:
     description: JSON list of the unit groups that have a test to run.
     value: ${{ steps.plan.outputs.unit_groups }}
+  unit_matrix:
+    description: >-
+      JSON list of the unit jobs, one `{group, shard, name}` per unsharded group and per shard of a sharded one, for
+      `strategy.matrix.include`.
+    value: ${{ steps.plan.outputs.unit_matrix }}
 runs:
   using: composite
   steps:

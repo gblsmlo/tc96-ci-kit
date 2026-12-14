@@ -68,6 +68,8 @@ The config keys:
 - `jobs`: repository job name to the globs that run it. Required.
 - `unlabeled`: the jobs of `jobs` a pull request without the `ci` label still runs.
 - `unitGroups`: group name to workspace names; the unit tests run as one job per group, the rest in `rest`.
+- `shards`: unit group name to the number of CI jobs (2 to 20) its test files are split across. Not for `rest`.
+- `timings`: sharded group name to the path, from the repository root, of its committed timings file.
 - `onDemand`: jobs that run only when asked, each gated by its globs on a pull request.
 - `skip`: `label` and `unless`, the label that skips the build and tests unless a changed file matches `unless`.
 - `documents`: paths only people read, so a change to them alone tests nothing. A folder ends in `/`; a bare name
@@ -83,6 +85,8 @@ The config keys:
   "jobs": { "db": ["packages/database/**"], "workflows": [".github/**"] },
   "unlabeled": ["workflows"],
   "unitGroups": { "api": ["@acme/api"] },
+  "shards": { "api": 3 },
+  "timings": { "api": ".github/ci/timings/api.json" },
   "skip": { "label": "skip-ci", "unless": ["bun.lock", "**/package.json"] },
   "documents": ["README.md", "docs/", "CHANGELOG.md"],
   "readers": { "apps/web/": ["@acme/admin"], "docs/runbooks/onboarding.md": ["@acme/seed"] },
@@ -92,8 +96,9 @@ The config keys:
 
 Two bins, both run from anywhere inside the repository (the root is the git top level):
 
-- `tc96-ci plan|unit|local|match`: the CI entry. `plan` prints the jobs, the unit scope and the unit groups, and with
-  `--github-output` writes them as step outputs; `--config <path>` reads another file.
+- `tc96-ci plan|unit|timings|local|match`: the CI entry. `plan` prints the jobs, the unit scope, the unit groups and the
+  unit matrix, and with `--github-output` writes them as the `jobs`, `scope`, `unit_groups` and `unit_matrix` step
+  outputs; `--config <path>` reads another file.
 - `tc96-affected [--base <ref>] [--exclude <workspace>]... [--dry-run]`: the tests of what the branch affects, with the
   same rules. `--exclude` leaves a slow workspace to CI: it is dropped after the selection, and the summary says
   `excluding <name> (left to CI)`. The command then lists the tested workspaces one `--filter <name>` each, because
@@ -120,6 +125,7 @@ A project installs it as a dev dependency, pinned by commit:
       jobs: ${{ steps.plan.outputs.jobs }}
       scope: ${{ steps.plan.outputs.scope }}
       unit_groups: ${{ steps.plan.outputs.unit_groups }}
+      unit_matrix: ${{ steps.plan.outputs.unit_matrix }}
     steps:
       - uses: actions/checkout@<sha> # <tag>
         with:
@@ -134,6 +140,42 @@ A project installs it as a dev dependency, pinned by commit:
     if: contains(fromJSON(needs.plan.outputs.jobs), 'unit')
     # ...
 ```
+
+### Sharding a unit group
+
+One large workspace can decide the CI time. With `shards`, the planner splits its group into N jobs, and `bun test`
+runs one subset of the workspace's files in each. A sharded group holds exactly one workspace: Bun drops `--shard` under
+`bun run --sequential`, and a timings file is keyed by one workspace's file paths. `unit_matrix` lists the unit jobs in the order of `unit_groups`: one
+`{ "group", "shard", "name" }` per unsharded group (`shard` is empty), and `1/N` to `N/N` for a sharded one.
+
+```yaml
+  unit:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'unit')
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.unit_matrix) }}
+    name: unit (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    steps:
+      # checkout, setup-bun, bun install
+      - run: bun run ci:unit --scope "$SCOPE" --group "$GROUP" ${SHARD:+--shard "$SHARD"}
+        env:
+          SCOPE: ${{ needs.plan.outputs.scope }}
+          GROUP: ${{ matrix.group }}
+          SHARD: ${{ matrix.shard }}
+```
+
+`tc96-ci unit --group <name> --shard K/N` passes `--shard=K/N` to the group's `test` script and, when the group has
+`timings`, `--timings=<absolute path>`. N must be the group's configured count. If the timings file does not exist it
+warns and runs without it, and Bun splits by file count. `tc96-ci local` runs each group once, unsharded.
+
+The timings file balances the shards by the duration of each test file. Every shard of a run must read the same file:
+with different files the shards partition differently, and a test file runs twice or never. That is why it is a
+committed file and not a cache, which two jobs can restore at different versions. Refresh it with
+`tc96-ci timings --group <name>`: it runs the group's tests unsharded at scope `all` and has Bun write the file
+(`--update-timings`); commit the result. It exits 1 for a group with no `timings` path.
 
 ## Local hooks (L0)
 
