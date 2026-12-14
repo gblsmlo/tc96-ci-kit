@@ -1,0 +1,20 @@
+{
+  "name": "@tc96/ci-kit",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "tc96-ci": "planner/src/ci.ts",
+    "tc96-affected": "planner/src/cli.ts"
+  },
+  "exports": {
+    ".": "./planner/src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test planner"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^5.9.3"
+  }
+}

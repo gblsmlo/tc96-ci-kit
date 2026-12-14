@@ -1,0 +1,49 @@
+name: plan
+description: >-
+  Decides which jobs a change runs, from the repository's own config (`.github/ci/plan.json`), and exposes them as
+  outputs for the `if:` of the jobs that follow. Needs Bun on PATH and a checkout with history (`fetch-depth: 0`). It
+  needs no `bun install`: the planner imports only Bun and Node built-ins.
+inputs:
+  config:
+    description: Path of the plan config, relative to the repository root.
+    default: .github/ci/plan.json
+  base:
+    description: The branch the change is measured against.
+    default: ${{ github.base_ref || 'main' }}
+  ci-label:
+    description: The label that opts a pull request into the repository jobs.
+    default: ci
+  skip-label:
+    description: The label that skips the build and the tests of a pull request. Must match `skip.label` of the config.
+    default: skip-ci
+outputs:
+  jobs:
+    description: JSON list of the jobs the change runs.
+    value: ${{ steps.plan.outputs.jobs }}
+  scope:
+    description: "The scope of the unit tests: `all`, `affected` or `none`."
+    value: ${{ steps.plan.outputs.scope }}
+  unit_groups:
+    description: JSON list of the unit groups that have a test to run.
+    value: ${{ steps.plan.outputs.unit_groups }}
+runs:
+  using: composite
+  steps:
+    - id: labels
+      if: github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ github.event.pull_request.number }}
+        REPOSITORY: ${{ github.repository }}
+      run: echo "names=$(gh pr view "$PR" --repo "$REPOSITORY" --json labels --jq '[.labels[].name]')" >> "$GITHUB_OUTPUT"
+    - id: plan
+      shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        BASE: ${{ inputs.base }}
+        EVENT: ${{ github.event_name }}
+        DRAFT: ${{ github.event.pull_request.draft || false }}
+        CI_LABEL: ${{ contains(fromJSON(steps.labels.outputs.names || '[]'), inputs.ci-label) }}
+        SKIP_LABEL: ${{ contains(fromJSON(steps.labels.outputs.names || '[]'), inputs.skip-label) }}
+      run: bun "$GITHUB_ACTION_PATH/../../planner/src/ci.ts" plan --config "$CONFIG" --base "origin/$BASE" --event "$EVENT" --draft "$DRAFT" --ci-label "$CI_LABEL" --skip-label "$SKIP_LABEL" --github-output
