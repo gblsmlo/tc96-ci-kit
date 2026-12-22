@@ -203,4 +203,10 @@ describe('readWorkspaces', () => {
     expect(workspaces.find(({ name }) => name === '@acme/web')?.dependencies).toEqual(['@acme/core'])
     expect(workspaces.find(({ name }) => name === '@acme/core')?.dependencies).toEqual([])
   })
+
+  test('a root without workspaces has none', async () => {
+    const root = await makeDir()
+    await writeFiles(root, { 'package.json': JSON.stringify({ name: 'acme' }) })
+    expect(await readWorkspaces(root)).toEqual([])
+  })
 })

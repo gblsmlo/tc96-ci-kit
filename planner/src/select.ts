@@ -31,11 +31,14 @@ export const DEFAULT_DOCUMENTS = ['README.md', 'AGENTS.md', 'docs/']
 
 const DEPENDENCY_FIELDS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'] as const
 
-/** The workspaces the root `package.json` lists, read from each folder's own `package.json`. */
+/**
+ * The workspaces the root `package.json` lists, read from each folder's own `package.json`. A repository without
+ * `workspaces` has none, so every file outside `documents` runs everything.
+ */
 export const readWorkspaces = async (root: string): Promise<Workspace[]> => {
   const manifest = await Bun.file(join(root, 'package.json')).json()
   const found: { dir: string; name: string; dependencies: string[] }[] = []
-  for (const pattern of manifest.workspaces as string[])
+  for (const pattern of (manifest.workspaces ?? []) as string[])
     for await (const path of new Glob(`${pattern}/package.json`).scan({ cwd: root, onlyFiles: true })) {
       const workspace = await Bun.file(join(root, path)).json()
       const dependencies = DEPENDENCY_FIELDS.flatMap((field) => Object.keys(workspace[field] ?? {}))
