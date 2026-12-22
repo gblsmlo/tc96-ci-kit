@@ -29,7 +29,7 @@ did not, and writes every job's result to the step summary. Skipped counts as pa
   ci-ok:
     if: always()
     needs: [static, unit]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: gblsmlo/tc96-ci-kit/actions/ci-ok@<sha> # <tag>
         with:
@@ -122,7 +122,7 @@ A project installs it as a dev dependency, pinned by commit:
 
 ```yaml
   plan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       pull-requests: read
@@ -137,6 +137,8 @@ A project installs it as a dev dependency, pinned by commit:
           fetch-depth: 0
           persist-credentials: false
       - uses: oven-sh/setup-bun@<sha> # <tag>
+        with:
+          bun-version-file: package.json
       - id: plan
         uses: gblsmlo/tc96-ci-kit/actions/plan@<sha> # <tag>
 
@@ -162,7 +164,7 @@ runs one subset of the workspace's files in each. A sharded group holds exactly 
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.unit_matrix) }}
     name: unit (${{ matrix.name }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       # checkout, setup-bun, bun install
       - run: bun run ci:unit --scope "$SCOPE" --group "$GROUP" ${SHARD:+--shard "$SHARD"}
